@@ -28,7 +28,7 @@ hyper-util = { version = "0.1", optional = true, features = ["tokio", "client-le
 indexmap = "2"
 md-5 = "0.10"
 php-std = { version = "0.1.0", git = "https://github.com/utopia-rs/php-std" }
-quick-xml = { version = "0.38", optional = true }
+quick-xml = { version = "0.41", optional = true }
 rand = { version = "0.10", optional = true, default-features = false, features = ["thread_rng"] }
 rustix = { version = "1", default-features = false, features = ["std", "fs", "system"] }
 sha2 = "0.10"
