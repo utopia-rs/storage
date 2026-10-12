@@ -1,0 +1,49 @@
+[package]
+name = "utopia-storage"
+description = "File storage devices: the local disk and S3-compatible object stores (AWS, DigitalOcean Spaces, Backblaze, Linode, Wasabi), with chunked uploads, conditional writes, telemetry and upload validators."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "BSD-3-Clause"
+
+[features]
+default = ["s3", "telemetry"]
+# S3 and the S3-compatible devices: SigV4 over HTTP(S), with retries.
+s3 = ["dep:http-body-util", "dep:hyper", "dep:hyper-rustls", "dep:hyper-util", "dep:quick-xml", "dep:rand"]
+# The `Telemetry` decorator recording a histogram around every operation.
+telemetry = ["dep:utopia-telemetry"]
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+futures-util = { version = "0.3", default-features = false, features = ["std", "async-await-macro"] }
+hex = "0.4"
+hmac = "0.12"
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", optional = true, features = ["server", "http1", "client"] }
+hyper-rustls = { version = "0.27", optional = true, default-features = false, features = ["http1", "ring", "tls12", "webpki-roots"] }
+hyper-util = { version = "0.1", optional = true, features = ["tokio", "client-legacy", "http1"] }
+indexmap = "2"
+md-5 = "0.10"
+php-std = { version = "0.1.0", git = "https://github.com/utopia-rs/php-std" }
+quick-xml = { version = "0.38", optional = true }
+rand = { version = "0.10", optional = true, default-features = false, features = ["thread_rng"] }
+rustix = { version = "1", default-features = false, features = ["std", "fs", "system"] }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "fs", "io-util", "rt"] }
+utopia-telemetry = { version = "0.1.0", git = "https://github.com/utopia-rs/telemetry", optional = true, default-features = false }
+utopia-validators = { version = "0.1.0", git = "https://github.com/utopia-rs/validators" }
+
+[dev-dependencies.utopia-telemetry]
+version = "0.1.0"
+git = "https://github.com/utopia-rs/telemetry"
+default-features = false
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "rt", "fs", "io-util"] }
+
+[package.metadata.utopia]
+php-sync = "da0119eda7c139b8f99b13d814e5a99f9b5ac418"
