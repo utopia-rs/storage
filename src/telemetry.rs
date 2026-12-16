@@ -6,9 +6,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use time::OffsetDateTime;
 use utopia_telemetry::{Histogram, Telemetry as Backend, Value};
 
-use crate::device::{self, Device, DeviceType, FileInfo, FileList, Metadata, UploadList};
+use crate::device::{self, Device, DeviceType, FileInfo, FileList, Metadata, Sink, UploadList};
 use crate::{Body, Error, Result};
 
 /// The bucket boundaries of the `storage.operation` histogram, in seconds.
@@ -24,7 +25,7 @@ const BOUNDARIES: &[f64] = &[0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.
 /// use utopia_storage::{Device, Local, Telemetry};
 /// use utopia_telemetry::{Kind, MemoryTelemetry};
 ///
-/// # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+/// # utopia_async::run(async {
 /// let telemetry = Arc::new(MemoryTelemetry::new());
 /// let device = Telemetry::new(&telemetry, Arc::new(Local::new("/tmp")));
 /// device.exists("/tmp/missing.txt").await?;
@@ -157,8 +158,26 @@ impl Device for Telemetry {
         self.measure("abort", self.device.abort(path, upload_id)).await
     }
 
-    async fn read(&self, path: &str, offset: u64, length: Option<u64>, etag: Option<&str>) -> Result<Body> {
-        self.measure("read", self.device.read(path, offset, length, etag)).await
+    async fn read(
+        &self,
+        path: &str,
+        offset: u64,
+        length: Option<u64>,
+        etag: Option<&str>,
+        modified_since: Option<OffsetDateTime>,
+    ) -> Result<Body> {
+        self.measure("read", self.device.read(path, offset, length, etag, modified_since)).await
+    }
+
+    async fn stream(
+        &self,
+        path: &str,
+        sink: &mut dyn Sink,
+        offset: u64,
+        length: Option<u64>,
+        etag: Option<&str>,
+    ) -> Result<()> {
+        self.measure("stream", self.device.stream(path, sink, offset, length, etag)).await
     }
 
     async fn write(&self, path: &str, data: Body, content_type: &str) -> Result<String> {

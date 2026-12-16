@@ -7,9 +7,9 @@ use std::path::Path;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use chrono::{DateTime, FixedOffset};
 use md5::{Digest, Md5};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use time::OffsetDateTime;
+use utopia_async::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::device::{self, Device, DeviceType, FileInfo, FileList, Metadata, Part};
 use crate::{Body, Error, Result, mime};
@@ -30,21 +30,21 @@ const WHOLE_READ_SIZE: u64 = 1 << 20;
 /// they are joined.
 ///
 /// Reads and writes do their file I/O in one blocking call each (a whole
-/// small file at once), on the worker itself rather than through tokio's
-/// blocking pool: `block_in_place` on a multi-threaded runtime, in place on
+/// small file at once), on the worker itself rather than through the
+/// engine's blocking pool: `block_in_place` on a multi-threaded runtime, in place on
 /// a current-thread one. Larger bodies stream from the blocking pool.
 ///
 /// ```
 /// use utopia_storage::{Body, Device, Local};
 ///
-/// # tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+/// # utopia_async::run(async {
 /// let dir = std::env::temp_dir().join("utopia-storage-doc-local");
 /// let device = Local::new(dir.to_str().unwrap());
 /// let path = device.path("hello.txt");
 ///
 /// let etag = device.write(&path, Body::from("Hello World"), "text/plain").await?;
 /// assert_eq!(etag, "b10a8db164e0754105b7a99be72e3fe5");
-/// assert_eq!(&device.read(&path, 0, None, None).await?.bytes().await.unwrap()[..], b"Hello World");
+/// assert_eq!(&device.read(&path, 0, None, None, None).await?.bytes().await.unwrap()[..], b"Hello World");
 /// assert!(device.delete(&path, false).await?);
 /// # Ok::<(), utopia_storage::Error>(())
 /// # }).unwrap();
@@ -143,7 +143,7 @@ impl Local {
                 return Ok(Some((tmp, file)));
             }
             drop(file);
-            if written.is_err() || std::fs::rename(&tmp, &target).is_err() {
+            if written.is_err() || rename_locked(&tmp, &target).is_err() {
                 let _ = std::fs::remove_file(&tmp);
                 return Err(cant_write(&target));
             }
@@ -167,20 +167,81 @@ impl Local {
                 .await?;
             }
             drop(file);
-            tokio::fs::rename(&tmp, path).await.map_err(|_| cant_write(path))
+            let target = path.to_owned();
+            let staged = tmp.clone();
+            blocking(move || rename_locked(&staged, &target).map_err(|_| cant_write(&target))).await
         }
         .await;
         if let Err(e) = result {
-            let _ = tokio::fs::remove_file(&tmp).await;
+            let _ = utopia_async::fs::remove_file(&tmp).await;
             return Err(e);
         }
         Ok(hex::encode(hash.finalize()))
     }
 
+    /// Streams `data` into a temporary file next to `path`, returning the
+    /// staged path and the MD5 of the bytes written. Cleans up the temporary
+    /// file if reading or writing fails.
+    async fn stage_temp(&self, path: &str, mut data: Body) -> Result<(String, String)> {
+        let mut hash = Md5::new();
+        let ahead = read_ahead(&mut data).await;
+        let (chunk, last) = match &ahead {
+            Ok((chunk, last)) => (Some(chunk.clone()), *last),
+            Err(_) => (None, false),
+        };
+        if let Some(chunk) = &chunk {
+            hash.update(chunk);
+        }
+        let target = path.to_owned();
+        let (tmp, file) = blocking(move || {
+            let dir = php_std::path::dirname(&target);
+            let (tmp, mut file) =
+                temp_file(&dir, &format!("tmp_write_{}_", basename(&target))).map_err(|_| cant_write(&target))?;
+            let Some(chunk) = chunk else { return Ok((tmp, Some(file))) };
+            if io::Write::write_all(&mut file, &chunk).is_err() {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(cant_write(&target));
+            }
+            if last {
+                drop(file);
+                Ok((tmp, None))
+            } else {
+                Ok((tmp, Some(file)))
+            }
+        })
+        .await?;
+        let Some(mut file) = file else { return Ok((tmp, hex::encode(hash.finalize()))) };
+        let result = async {
+            ahead.map_err(Error::Body)?;
+            loop {
+                let chunk: Bytes = data.read(PIPE_CHUNK_SIZE).await.map_err(Error::Body)?;
+                if chunk.is_empty() {
+                    break;
+                }
+                hash.update(&chunk);
+                let target = path.to_owned();
+                file = blocking(move || {
+                    io::Write::write_all(&mut file, &chunk).map_err(|_| cant_write(&target))?;
+                    Ok(file)
+                })
+                .await?;
+            }
+            drop(file);
+            Ok(())
+        }
+        .await;
+        if let Err(e) = result {
+            let _ = utopia_async::fs::remove_file(&tmp).await;
+            return Err(e);
+        }
+        Ok((tmp, hex::encode(hash.finalize())))
+    }
+
     async fn count_chunks(&self, tmp: &str, path: &str) -> i64 {
         let prefix = format!("{}.part.", filename(path));
         let mut count = 0;
-        let Ok(mut entries) = tokio::fs::read_dir(tmp).await else { return 0 };
+        let Ok(mut entries) = utopia_async::fs::read_dir(tmp).await else { return 0 };
         while let Ok(Some(entry)) = entries.next_entry().await {
             let name = entry.file_name();
             let name = name.to_string_lossy();
@@ -200,13 +261,13 @@ impl Local {
             blocking(move || temp_file(&dir, &prefix).map_err(|_| Error::Storage(String::new()))).await
         }
         .map_err(|_| failed())?;
-        let mut dest = tokio::fs::File::from_std(dest);
+        let mut dest = utopia_async::fs::File::from_std(dest);
         let mut parts = Vec::new();
         for i in 1..=chunks {
             let part = format!("{tmp}/{}.part.{i}", filename(path));
-            let Ok(mut src) = tokio::fs::File::open(&part).await else {
+            let Ok(mut src) = utopia_async::fs::File::open(&part).await else {
                 drop(dest);
-                let _ = tokio::fs::remove_file(&assemble).await;
+                let _ = utopia_async::fs::remove_file(&assemble).await;
                 // The chunks go once joined: a file in place means another
                 // request assembled it meanwhile, and there is nothing left to do.
                 if exists(path).await {
@@ -214,48 +275,53 @@ impl Local {
                 }
                 return Err(Error::Storage(format!("Failed to open chunk {part}")));
             };
-            if tokio::io::copy(&mut src, &mut dest).await.is_err() {
+            if utopia_async::io::copy(&mut src, &mut dest).await.is_err() {
                 drop(dest);
-                let _ = tokio::fs::remove_file(&assemble).await;
+                let _ = utopia_async::fs::remove_file(&assemble).await;
                 return Err(Error::Storage(format!("Failed to copy chunk {part}")));
             }
             parts.push(part);
         }
         let _ = dest.flush().await;
         drop(dest);
-        if tokio::fs::rename(&assemble, path).await.is_err() {
-            let _ = tokio::fs::remove_file(&assemble).await;
-            return Err(Error::Storage(format!("Failed to finalize assembled file {path}")));
+        let target = path.to_owned();
+        let assembled = assemble.clone();
+        let renamed = blocking(move || {
+            rename_locked(&assembled, &target)
+                .map_err(|_| Error::Storage(format!("Failed to finalize assembled file {target}")))
+        })
+        .await;
+        if let Err(err) = renamed {
+            let _ = utopia_async::fs::remove_file(&assemble).await;
+            return Err(err);
         }
         for part in parts {
             // PHP: a failure only raises a warning.
-            let _ = tokio::fs::remove_file(part).await;
+            let _ = utopia_async::fs::remove_file(part).await;
         }
-        let _ = tokio::fs::remove_dir(&tmp).await;
+        let _ = utopia_async::fs::remove_dir(&tmp).await;
         Ok(())
     }
 
     async fn delete_path_at(&self, path: &str) -> bool {
-        let root_real = canonical(&self.root).await;
-        let Some(real) = canonical(&format!("{}/{path}", self.root)).await else { return false };
-        if !is_dir(&real).await {
+        let Some(root_real) = canonical(&self.root).await else { return false };
+        let raw = format!("{}/{}", self.root, path.trim_end_matches('/'));
+        if is_link(&raw).await {
+            return false;
+        }
+        let Some(real) = canonical(&raw).await else { return false };
+        if real == root_real || !Path::new(&real).starts_with(Path::new(&root_real)) || !is_dir(&real).await {
             return false;
         }
         for file in scan_directory(&real).await {
-            if is_dir(&file).await {
-                // PHP strips the length of `root/` from the resolved path;
-                // here the resolved root is stripped (see the spec's quirks).
-                let base = match &root_real {
-                    Some(r) => format!("{r}/"),
-                    None => format!("{}/", self.root),
-                };
-                let relative = file.get(base.len()..).unwrap_or_default().to_owned();
-                Box::pin(self.delete_path_at(&relative)).await;
+            if is_dir(&file).await && !is_link(&file).await {
+                let Ok(relative) = Path::new(&file).strip_prefix(Path::new(&root_real)) else { continue };
+                Box::pin(self.delete_path_at(&relative.to_string_lossy())).await;
             } else {
                 let _ = self.delete(&file, true).await;
             }
         }
-        tokio::fs::remove_dir(&real).await.is_ok()
+        utopia_async::fs::remove_dir(&real).await.is_ok()
     }
 }
 
@@ -302,12 +368,8 @@ impl Device for Local {
         let tmp = format!("{dir}/tmp_{}", basename(path));
         create_directory(&tmp).await;
         let part = format!("{tmp}/{}.part.{chunk}", filename(path));
-        // A chunk uploaded again is not written twice.
-        if !exists(&part).await {
-            let file =
-                tokio::fs::File::create(&part).await.map_err(|_| Error::Storage(format!("Can't write file {part}")))?;
-            pipe(file, &part, data).await?;
-        }
+        // A resent chunk replaces the stored one, as S3 does with a resent part.
+        self.write_atomic(&part, data, false).await?;
         let received = self.count_chunks(&tmp, path).await;
         metadata.parts_mut().insert(chunk, Part::Received);
         metadata.chunks = Some(received);
@@ -343,7 +405,8 @@ impl Device for Local {
 
     async fn abort(&self, path: &str, _upload_id: &str) -> Result<bool> {
         if exists(path).await {
-            let _ = tokio::fs::remove_file(path).await;
+            let target = path.to_owned();
+            let _ = blocking(move || Ok(remove_file_locked(&target).is_ok())).await;
         }
         let dir = php_std::path::dirname(path);
         let tmp = format!("{dir}/tmp_{}/", basename(path));
@@ -357,12 +420,23 @@ impl Device for Local {
         for file in scan_directory(&tmp).await {
             let _ = self.delete(&file, true).await;
         }
-        Ok(tokio::fs::remove_dir(&tmp).await.is_ok())
+        Ok(utopia_async::fs::remove_dir(&tmp).await.is_ok())
     }
 
-    async fn read(&self, path: &str, offset: u64, length: Option<u64>, etag: Option<&str>) -> Result<Body> {
+    async fn read(
+        &self,
+        path: &str,
+        offset: u64,
+        length: Option<u64>,
+        etag: Option<&str>,
+        modified_since: Option<OffsetDateTime>,
+    ) -> Result<Body> {
+        if etag.is_some() && modified_since.is_some() {
+            return Err(Error::InvalidArgument("A read cannot be conditional on both an ETag and a time".into()));
+        }
         let (path, etag) = (path.to_owned(), etag.map(str::to_owned));
-        blocking(move || read_file(&path, offset, length, etag.as_deref())).await
+        let since = modified_since.map(OffsetDateTime::unix_timestamp);
+        blocking(move || read_file(&path, offset, length, etag.as_deref(), since)).await
     }
 
     async fn write(&self, path: &str, data: Body, _content_type: &str) -> Result<String> {
@@ -374,7 +448,7 @@ impl Device for Local {
         if !exists(&dir).await && !create_directory(&dir).await {
             return Err(Error::Storage(format!("Can't create directory {dir}")));
         }
-        let file = match tokio::fs::OpenOptions::new().write(true).create_new(true).open(path).await {
+        let file = match utopia_async::fs::OpenOptions::new().write(true).create_new(true).open(path).await {
             Ok(file) => file,
             Err(_) if exists(path).await => {
                 return Err(Error::precondition(format!("File {path} already exists")));
@@ -385,7 +459,7 @@ impl Device for Local {
         // fails must give it back, or the path can never be created again.
         let result = pipe(file, path, data).await;
         if result.is_err() {
-            let _ = tokio::fs::remove_file(path).await;
+            let _ = utopia_async::fs::remove_file(path).await;
         }
         result
     }
@@ -394,10 +468,47 @@ impl Device for Local {
         if !exists(path).await {
             return Err(Error::precondition(format!("File {path} is gone")));
         }
-        if self.file_hash(path).await? != etag {
-            return Err(Error::precondition(format!("File {path} no longer has ETag {etag}")));
-        }
-        self.write_atomic(path, data, false).await
+        let (tmp, new_etag) = match self.stage_temp(path, data).await {
+            Ok(staged) => staged,
+            Err(err) => {
+                if !exists(path).await {
+                    return Err(Error::precondition(format!("File {path} is gone")));
+                }
+                return Err(err);
+            }
+        };
+        let (target, expected) = (path.to_owned(), etag.to_owned());
+        blocking(move || {
+            let dir = php_std::path::dirname(&target);
+            let commit = (|| -> Result<()> {
+                let _guard = match lock_dir(&dir) {
+                    Ok(guard) => guard,
+                    Err(_) if !Path::new(&target).exists() => {
+                        return Err(Error::precondition(format!("File {target} is gone")));
+                    }
+                    Err(_) => return Err(cant_write(&target)),
+                };
+                let mut existing = match std::fs::File::open(&target) {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound || std::fs::metadata(&target).is_err() => {
+                        return Err(Error::precondition(format!("File {target} is gone")));
+                    }
+                    Err(_) => return Err(Error::Storage(format!("Failed to hash file {target}"))),
+                };
+                let current = hash_std_file(&mut existing)
+                    .map_err(|_| Error::Storage(format!("Failed to hash file {target}")))?;
+                if current != expected {
+                    return Err(Error::precondition(format!("File {target} no longer has ETag {expected}")));
+                }
+                std::fs::rename(&tmp, &target).map_err(|_| cant_write(&target))
+            })();
+            if commit.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            commit
+        })
+        .await?;
+        Ok(new_etag)
     }
 
     async fn copy(&self, source: &str, target: &str, to: Option<&dyn Device>, chunk_size: i64) -> Result<bool> {
@@ -412,7 +523,14 @@ impl Device for Local {
         if !exists(&dir).await && !create_directory(&dir).await {
             return Err(Error::Storage(format!("Can't create directory {dir}")));
         }
-        Ok(tokio::fs::rename(source, target).await.is_ok())
+        let (src, dst) = (source.to_owned(), target.to_owned());
+        Ok(blocking(move || {
+            let src_dir = php_std::path::dirname(&src);
+            let Ok(_guards) = lock_dirs(&src_dir, &dir) else { return Ok(false) };
+            Ok(std::fs::rename(&src, &dst).is_ok())
+        })
+        .await
+        .unwrap_or(false))
     }
 
     async fn delete(&self, path: &str, recursive: bool) -> Result<bool> {
@@ -447,12 +565,13 @@ impl Device for Local {
         let page = array_slice(&paths, offset, max);
         let mut files = Vec::with_capacity(page.len());
         for path in page {
-            let meta = tokio::fs::metadata(path).await.ok();
+            let meta = utopia_async::fs::metadata(path).await.ok();
             files.push(FileInfo {
                 path: path.clone(),
                 size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
                 modified_at: meta.as_ref().and_then(|m| at(m.mtime())),
                 etag: None,
+                mime_type: None,
             });
         }
         let next = offset + page.len() as i64;
@@ -463,17 +582,18 @@ impl Device for Local {
         if !exists(path).await {
             return Err(Error::not_found(format!("File not found: {path}")));
         }
-        let modified = tokio::fs::metadata(path).await.ok().and_then(|m| at(m.mtime()));
+        let modified = utopia_async::fs::metadata(path).await.ok().and_then(|m| at(m.mtime()));
         Ok(FileInfo {
             path: path.to_owned(),
             size: self.file_size(path).await?,
             modified_at: modified,
             etag: Some(self.file_hash(path).await?),
+            mime_type: Some(self.file_mime_type(path).await?),
         })
     }
 
     async fn file_size(&self, path: &str) -> Result<u64> {
-        match tokio::fs::metadata(path).await {
+        match utopia_async::fs::metadata(path).await {
             Ok(meta) => Ok(meta.len()),
             Err(_) if exists(path).await => Err(Error::Storage(format!("Failed to get size of file {path}"))),
             Err(_) => Err(Error::not_found(format!("File not found: {path}"))),
@@ -487,7 +607,7 @@ impl Device for Local {
         if is_dir(path).await {
             return Ok("directory".to_owned());
         }
-        let mut file = tokio::fs::File::open(path)
+        let mut file = utopia_async::fs::File::open(path)
             .await
             .map_err(|_| Error::Storage(format!("Failed to get mime type of file {path}")))?;
         let mut head = Vec::with_capacity(mime::SNIFF_LENGTH);
@@ -507,7 +627,7 @@ impl Device for Local {
                 Error::not_found(format!("File not found: {path}"))
             }
         };
-        let Ok(mut file) = tokio::fs::File::open(path).await else { return Err(failed().await) };
+        let Ok(mut file) = utopia_async::fs::File::open(path).await else { return Err(failed().await) };
         match hash_file(&mut file).await {
             Ok(hash) => Ok(hash),
             Err(_) => Err(failed().await),
@@ -521,15 +641,15 @@ impl Device for Local {
 
 /// `file_exists()`: anything at the path, following symbolic links.
 async fn exists(path: &str) -> bool {
-    !path.is_empty() && tokio::fs::metadata(path).await.is_ok()
+    !path.is_empty() && utopia_async::fs::metadata(path).await.is_ok()
 }
 
 async fn is_dir(path: &str) -> bool {
-    tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir())
+    utopia_async::fs::metadata(path).await.is_ok_and(|m| m.is_dir())
 }
 
 async fn canonical(path: &str) -> Option<String> {
-    tokio::fs::canonicalize(path).await.ok().map(|p| p.to_string_lossy().into_owned())
+    utopia_async::fs::canonicalize(path).await.ok().map(|p| p.to_string_lossy().into_owned())
 }
 
 /// `createDirectory()`: `mkdir -p` with mode 0755, `true` when it exists.
@@ -552,18 +672,9 @@ fn make_directory(path: &str) -> bool {
 /// more than most local file operations: on a multi-threaded runtime the
 /// worker becomes a blocking thread for the call (`block_in_place`) and
 /// hands its other tasks to another; a current-thread runtime, which has no
-/// other worker to hand them to, runs it in place, as PHP does. Outside a
-/// runtime, or on any other flavor, it goes to the blocking pool.
+/// other worker to hand them to, runs it in place, as PHP does.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
-    use tokio::runtime::{Handle, RuntimeFlavor};
-
-    match Handle::try_current().map(|handle| handle.runtime_flavor()) {
-        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
-        Ok(RuntimeFlavor::CurrentThread) => work(),
-        _ => tokio::task::spawn_blocking(work)
-            .await
-            .map_err(|e| Error::Storage(format!("File operation failed: {e}")))?,
-    }
+    utopia_async::block_in_place(work)
 }
 
 /// The error of a write that failed after the directory was in place.
@@ -650,7 +761,7 @@ fn random() -> u64 {
 
 /// Pipes a body into an open file and closes it. Returns the MD5 of the
 /// bytes written, the file's ETag.
-async fn pipe(mut file: tokio::fs::File, path: &str, mut data: Body) -> Result<String> {
+async fn pipe(mut file: utopia_async::fs::File, path: &str, mut data: Body) -> Result<String> {
     if data.is_seekable() {
         data.rewind().await.map_err(Error::Body)?;
     }
@@ -669,7 +780,7 @@ async fn pipe(mut file: tokio::fs::File, path: &str, mut data: Body) -> Result<S
 
 /// `read()`, in one blocking call: open, check the ETag, seek,
 /// and read the range when there is one (or the rest of a small file).
-fn read_file(path: &str, offset: u64, length: Option<u64>, etag: Option<&str>) -> Result<Body> {
+fn read_file(path: &str, offset: u64, length: Option<u64>, etag: Option<&str>, since: Option<i64>) -> Result<Body> {
     use std::io::{Read, Seek};
 
     let failed = || Error::Storage(format!("Failed to read file {path}"));
@@ -682,17 +793,14 @@ fn read_file(path: &str, offset: u64, length: Option<u64>, etag: Option<&str>) -
         }
         Err(_) => return Err(failed()),
     };
+    if let Some(since) = since
+        && let Ok(meta) = file.metadata()
+        && std::os::unix::fs::MetadataExt::mtime(&meta) <= since
+    {
+        return Err(Error::NotModified(format!("File {path} has not been modified")));
+    }
     if let Some(etag) = etag {
-        let mut hash = Md5::new();
-        let mut buffer = vec![0; 1 << 16];
-        loop {
-            let n = file.read(&mut buffer).map_err(|_| failed())?;
-            if n == 0 {
-                break;
-            }
-            hash.update(&buffer[..n]);
-        }
-        if hex::encode(hash.finalize()) != etag {
+        if hash_std_file(&mut file).map_err(|_| failed())? != etag {
             return Err(Error::precondition(format!("File {path} no longer has ETag {etag}")));
         }
         file.rewind().map_err(|_| failed())?;
@@ -717,8 +825,64 @@ fn read_file(path: &str, offset: u64, length: Option<u64>, etag: Option<&str>) -
     Ok(Body::from(window))
 }
 
+/// The MD5 of an open blocking file, read from where it is.
+fn hash_std_file(file: &mut std::fs::File) -> io::Result<String> {
+    use std::io::Read;
+
+    let mut hash = Md5::new();
+    let mut buffer = vec![0; 1 << 16];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
+/// Acquires an exclusive `flock` on `dir`, serializing conditional
+/// replacements and atomic target mutations across tasks and processes
+/// without leaving lock files behind.
+fn lock_dir(dir: &str) -> io::Result<std::fs::File> {
+    let file = std::fs::File::open(dir)?;
+    loop {
+        match rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive) {
+            Ok(()) => return Ok(file),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(err) => return Err(io::Error::from(err)),
+        }
+    }
+}
+
+/// Acquires exclusive `flock`s on up to two directories in canonical-path
+/// order to prevent deadlocks when moving files across directories.
+fn lock_dirs(a: &str, b: &str) -> io::Result<(std::fs::File, Option<std::fs::File>)> {
+    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.into());
+    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.into());
+    if ca == cb {
+        return Ok((lock_dir(a)?, None));
+    }
+    if ca < cb { Ok((lock_dir(a)?, Some(lock_dir(b)?))) } else { Ok((lock_dir(b)?, Some(lock_dir(a)?))) }
+}
+
+/// Atomically renames `from` over `to` while holding an exclusive `flock` on
+/// `to`'s parent directory.
+fn rename_locked(from: &str, to: &str) -> io::Result<()> {
+    let dir = php_std::path::dirname(to);
+    let _guard = lock_dir(&dir)?;
+    std::fs::rename(from, to)
+}
+
+/// Removes `path` while holding an exclusive `flock` on its parent directory.
+fn remove_file_locked(path: &str) -> io::Result<()> {
+    let dir = php_std::path::dirname(path);
+    let _guard = lock_dir(&dir)?;
+    std::fs::remove_file(path)
+}
+
 /// The MD5 of an open file, read from where it is.
-async fn hash_file(file: &mut tokio::fs::File) -> io::Result<String> {
+async fn hash_file(file: &mut utopia_async::fs::File) -> io::Result<String> {
     let mut hash = Md5::new();
     let mut buffer = vec![0; 1 << 16];
     loop {
@@ -732,39 +896,39 @@ async fn hash_file(file: &mut tokio::fs::File) -> io::Result<String> {
 }
 
 /// `new \DateTimeImmutable('@' . $timestamp)`: UTC.
-fn at(timestamp: i64) -> Option<DateTime<FixedOffset>> {
-    DateTime::from_timestamp(timestamp, 0).map(|d| d.fixed_offset())
+fn at(timestamp: i64) -> Option<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp(timestamp).ok()
 }
 
 /// The files and directories directly inside a directory, hidden ones
-/// included: the names `glob('dir/*')` matches in byte order, then those
-/// `glob('dir/.[!.]*')` matches.
+/// included, in byte order (`scandir()` without `.` and `..`). Names are
+/// taken literally, so an entry named like a glob pattern matches nothing
+/// else.
 async fn scan_directory(dir: &str) -> Vec<String> {
     let dir = String::from_utf8_lossy(php_std::string::rtrim(dir.as_bytes(), b"/")).into_owned();
-    let read = if dir.is_empty() { "/" } else { dir.as_str() };
-    let mut visible = Vec::new();
-    let mut hidden = Vec::new();
-    if let Ok(mut entries) = tokio::fs::read_dir(read).await {
+    let read = format!("{dir}/");
+    let mut names = Vec::new();
+    if let Ok(mut entries) = utopia_async::fs::read_dir(&read).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with('.') {
-                visible.push(name);
-            } else if name.len() >= 2 && name.as_bytes()[1] != b'.' {
-                hidden.push(name);
-            }
+            names.push(entry.file_name().to_string_lossy().into_owned());
         }
     }
-    visible.sort_unstable();
-    hidden.sort_unstable();
-    visible.into_iter().chain(hidden).map(|name| format!("{dir}/{name}")).collect()
+    names.sort_unstable();
+    names.into_iter().map(|name| format!("{dir}/{name}")).collect()
+}
+
+async fn is_link(path: &str) -> bool {
+    utopia_async::fs::symlink_metadata(path).await.is_ok_and(|m| m.file_type().is_symlink())
 }
 
 /// `delete()`: a file or link, or with `recursive` a directory and all in it.
 async fn delete(path: String, recursive: bool) -> bool {
-    let meta = tokio::fs::symlink_metadata(&path).await;
+    let meta = utopia_async::fs::symlink_metadata(&path).await;
     let followed_dir = is_dir(&path).await;
-    if followed_dir && recursive {
-        let Ok(mut entries) = tokio::fs::read_dir(&path).await else { return false };
+    // A symbolic link is unlinked, never followed into what it points at.
+    let link = meta.as_ref().is_ok_and(|m| m.file_type().is_symlink());
+    if recursive && followed_dir && !link {
+        let Ok(mut entries) = utopia_async::fs::read_dir(&path).await else { return false };
         let mut names = Vec::new();
         while let Ok(Some(entry)) = entries.next_entry().await {
             names.push(entry.file_name().to_string_lossy().into_owned());
@@ -775,18 +939,18 @@ async fn delete(path: String, recursive: bool) -> bool {
                 return false;
             }
         }
-        return tokio::fs::remove_dir(&path).await.is_ok();
+        return utopia_async::fs::remove_dir(&path).await.is_ok();
     }
     match meta {
         Ok(m) if (m.is_file() || m.file_type().is_symlink()) || (!followed_dir && Path::new(&path).is_file()) => {
-            tokio::fs::remove_file(&path).await.is_ok()
+            blocking(move || Ok(remove_file_locked(&path).is_ok())).await.unwrap_or(false)
         }
         _ => false,
     }
 }
 
 async fn directory_size(path: String) -> i64 {
-    let Ok(mut entries) = tokio::fs::read_dir(&path).await else { return -1 };
+    let Ok(mut entries) = utopia_async::fs::read_dir(&path).await else { return -1 };
     let mut size = 0i64;
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -797,7 +961,7 @@ async fn directory_size(path: String) -> i64 {
         if is_dir(&full).await {
             size += Box::pin(directory_size(format!("{full}/"))).await;
         } else {
-            size += tokio::fs::metadata(&full).await.map(|m| m.len() as i64).unwrap_or(0);
+            size += utopia_async::fs::metadata(&full).await.map(|m| m.len() as i64).unwrap_or(0);
         }
     }
     size
@@ -827,24 +991,174 @@ mod tests {
             let path = device.path(&format!("nested/{size}.bin"));
             let etag = device.write(&path, Body::from(data.clone()), "").await.unwrap();
             assert_eq!(etag, hex::encode(Md5::digest(&data)));
-            let read = device.read(&path, 0, None, Some(&etag)).await.unwrap().bytes().await.unwrap();
+            let read = device.read(&path, 0, None, Some(&etag), None).await.unwrap().bytes().await.unwrap();
             assert_eq!(read.len(), size);
             assert!(read[..] == data[..]);
             if size > 20 {
-                let range = device.read(&path, 5, Some(10), None).await.unwrap().bytes().await.unwrap();
+                let range = device.read(&path, 5, Some(10), None, None).await.unwrap().bytes().await.unwrap();
                 assert_eq!(&range[..], &data[5..15]);
             }
         }
         assert!(device.delete(device.root(), true).await.unwrap());
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[utopia_async::test]
     async fn round_trip_on_current_thread() {
         round_trip("current-thread").await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[utopia_async::test(threads = 2)]
     async fn round_trip_on_multi_thread() {
         round_trip("multi-thread").await;
+    }
+
+    #[utopia_async::test]
+    async fn delete_path_is_constrained_to_root() {
+        let base = std::env::temp_dir().join(format!("utopia-storage-delete-path-{}", random()));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("nested/child")).unwrap();
+        std::fs::create_dir_all(root.join("keep")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("nested/child/file.txt"), b"gone").unwrap();
+        std::fs::write(root.join("keep/file.txt"), b"stay").unwrap();
+        std::fs::write(outside.join("secret.txt"), b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link-out")).unwrap();
+        std::os::unix::fs::symlink(root.join("keep"), root.join("link-in")).unwrap();
+
+        let device = Local::new(root.to_string_lossy());
+
+        // Relative traversal outside root is refused.
+        assert!(!device.delete_path("../outside").await.unwrap());
+        assert!(outside.join("secret.txt").exists());
+
+        // Symlinks pointing outside or inside root are refused without touching targets.
+        assert!(!device.delete_path("link-out").await.unwrap());
+        assert!(!device.delete_path("link-out/").await.unwrap());
+        assert!(outside.join("secret.txt").exists());
+        assert!(!device.delete_path("link-in").await.unwrap());
+        assert!(root.join("keep/file.txt").exists());
+
+        // Deleting the root itself is refused.
+        for self_ref in ["", ".", "keep/.."] {
+            assert!(!device.delete_path(self_ref).await.unwrap(), "refuse {self_ref:?}");
+        }
+        assert!(root.join("keep/file.txt").exists());
+
+        // A real directory inside root is recursively removed.
+        assert!(device.delete_path("nested").await.unwrap());
+        assert!(!root.join("nested").exists());
+        assert!(root.join("keep/file.txt").exists());
+        assert!(outside.join("secret.txt").exists());
+
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[utopia_async::test(threads = 4)]
+    async fn replace_is_atomic_under_concurrent_writers() {
+        let root = std::env::temp_dir().join(format!("utopia-storage-replace-race-{}", random()));
+        let device = std::sync::Arc::new(Local::new(root.to_string_lossy()));
+        let path = device.path("state.txt");
+
+        // Missing file fails with PreconditionFailed.
+        let err = device.replace(&path, Body::from("x"), "deadbeef", "text/plain").await.unwrap_err();
+        assert!(matches!(err, Error::PreconditionFailed { .. }), "{err:?}");
+
+        let initial = device.write(&path, Body::from("v0"), "text/plain").await.unwrap();
+
+        // Wrong ETag fails with PreconditionFailed and leaves content intact.
+        let err = device
+            .replace(&path, Body::from("wrong"), "00000000000000000000000000000000", "text/plain")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::PreconditionFailed { .. }), "{err:?}");
+        assert_eq!(&device.read(&path, 0, None, None, None).await.unwrap().bytes().await.unwrap()[..], b"v0");
+
+        // Run several rounds of 16 concurrent racers all conditioned on the same ETag.
+        let mut current = initial;
+        for round in 0..5 {
+            let start = std::sync::Arc::new(std::sync::Barrier::new(16));
+            let mut handles = Vec::with_capacity(16);
+            for worker in 0..16 {
+                let dev = device.clone();
+                let p = path.clone();
+                let expected = current.clone();
+                let barrier = start.clone();
+                handles.push(utopia_async::spawn(async move {
+                    let payload = format!("round-{round}-worker-{worker}");
+                    utopia_async::block_in_place(|| barrier.wait());
+                    let res = dev.replace(&p, Body::from(payload.clone()), &expected, "text/plain").await;
+                    (payload, res)
+                }));
+            }
+            let mut winners = Vec::new();
+            let mut conflicts = 0usize;
+            for handle in handles {
+                let (payload, res) = handle.await.unwrap();
+                match res {
+                    Ok(etag) => winners.push((payload, etag)),
+                    Err(Error::PreconditionFailed { .. }) => conflicts += 1,
+                    Err(other) => panic!("unexpected replace error: {other:?}"),
+                }
+            }
+            assert_eq!(winners.len(), 1, "expected exactly 1 winner in round {round}, got {winners:?}");
+            assert_eq!(conflicts, 15);
+            let (winner_payload, winner_etag) = winners.pop().unwrap();
+            let on_disk = device.read(&path, 0, None, None, None).await.unwrap().bytes().await.unwrap();
+            assert_eq!(on_disk.as_ref(), winner_payload.as_bytes());
+            assert_eq!(device.file_hash(&path).await.unwrap(), winner_etag);
+            current = winner_etag;
+        }
+
+        // No temporary files were leaked by losing racers.
+        let entries: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries.len(), 1, "leaked temp files: {entries:?}");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[utopia_async::test(threads = 4)]
+    async fn finalize_coordinates_with_conditional_replace() {
+        let root = std::env::temp_dir().join(format!("utopia-storage-finalize-replace-{}", random()));
+        let device = std::sync::Arc::new(Local::new(root.to_string_lossy()));
+        let path = device.path("chunked.bin");
+
+        for round in 0..8 {
+            let initial =
+                device.write(&path, Body::from(format!("v{round}")), "application/octet-stream").await.unwrap();
+            let mut meta = Metadata::default();
+            device.prepare(&path, "application/octet-stream", 2, &mut meta).await.unwrap();
+            let part1 = format!("chunk1-{round}-");
+            let part2 = format!("chunk2-{round}");
+            let finalized_bytes = format!("{part1}{part2}");
+            device.upload_chunk(Body::from(part1), &path, 1, 2, &mut meta).await.unwrap();
+            device.upload_chunk(Body::from(part2), &path, 2, 2, &mut meta).await.unwrap();
+
+            let start = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let (d1, p1, b1) = (device.clone(), path.clone(), start.clone());
+            let mut m1 = meta.clone();
+            let fin = utopia_async::spawn(async move {
+                utopia_async::block_in_place(|| b1.wait());
+                d1.finalize(&p1, 2, &mut m1).await
+            });
+            let (d2, p2, b2) = (device.clone(), path.clone(), start.clone());
+            let replacement = format!("replaced-{round}");
+            let rep_payload = replacement.clone();
+            let rep = utopia_async::spawn(async move {
+                utopia_async::block_in_place(|| b2.wait());
+                d2.replace(&p2, Body::from(rep_payload), &initial, "application/octet-stream").await
+            });
+
+            assert!(fin.await.unwrap().unwrap());
+            let rep_res = rep.await.unwrap();
+            let on_disk = device.read(&path, 0, None, None, None).await.unwrap().bytes().await.unwrap();
+            // Linearizable outcomes:
+            // - replace ran before finalize: replace succeeded, then finalize overwrote it -> finalized_bytes on disk.
+            // - finalize ran before replace: replace saw changed ETag and failed -> finalized_bytes on disk.
+            // In neither order can replace silently overwrite the finalized upload.
+            assert_eq!(on_disk.as_ref(), finalized_bytes.as_bytes(), "round {round} rep_res={rep_res:?}");
+        }
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -9,8 +9,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::StreamExt;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use utopia_async::io::{AsyncReadExt, AsyncWriteExt};
+use utopia_async::net::{TcpListener, TcpStream};
 
 use super::*;
 use crate::Source;
@@ -120,7 +120,7 @@ impl Client for Draining {
     }
 }
 
-#[tokio::test]
+#[utopia_async::test]
 async fn an_upload_streams_its_body_and_resends_it_on_a_retry() {
     let live = Arc::new(Live::default());
     let client = Arc::new(Draining::default());
@@ -137,7 +137,7 @@ async fn an_upload_streams_its_body_and_resends_it_on_a_retry() {
     eprintln!("upload of {LARGE} bytes through a draining client: peak {} bytes in memory", live.peak());
 }
 
-#[tokio::test]
+#[utopia_async::test]
 async fn a_small_upload_is_sent_from_memory() {
     let client = Arc::new(Draining::default());
     client.attempts.store(1, Ordering::SeqCst);
@@ -159,11 +159,11 @@ async fn head(socket: &mut TcpStream) -> String {
     String::from_utf8(head).unwrap()
 }
 
-#[tokio::test]
+#[utopia_async::test]
 async fn the_http_client_streams_an_upload() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
+    let server = utopia_async::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let head = head(&mut socket).await.to_ascii_lowercase();
         let length: usize = head
@@ -194,14 +194,14 @@ async fn the_http_client_streams_an_upload() {
     eprintln!("upload of {LARGE} bytes through HttpClient: peak {} bytes in memory", live.peak());
 }
 
-#[tokio::test]
+#[utopia_async::test]
 async fn the_http_client_streams_a_download() {
     const FIRST: usize = 1 << 20;
     const SIZE: usize = 8 << 20;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let (proceed, wait) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(async move {
+    let (proceed, wait) = utopia_async::sync::oneshot::channel::<()>();
+    let server = utopia_async::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         head(&mut socket).await;
         let data: Vec<u8> = (0..SIZE).map(pattern).collect();
@@ -213,13 +213,13 @@ async fn the_http_client_streams_a_download() {
     });
     let device = S3::new("root", "key", "secret", &format!("http://{address}/bucket"), "us-east-1").unwrap();
 
-    let mut body = tokio::time::timeout(Duration::from_secs(10), device.read("root/large.bin", 0, None, None))
+    let mut body = utopia_async::timeout(Duration::from_secs(10), device.read("root/large.bin", 0, None, None, None))
         .await
         .expect("read() waited for the whole response")
         .unwrap();
     let mut received = 0;
     while received < FIRST {
-        let chunk = tokio::time::timeout(Duration::from_secs(10), body.read(1 << 16)).await.unwrap().unwrap();
+        let chunk = utopia_async::timeout(Duration::from_secs(10), body.read(1 << 16)).await.unwrap().unwrap();
         assert!(!chunk.is_empty());
         assert!(chunk.iter().enumerate().all(|(i, b)| *b == pattern(received + i)));
         received += chunk.len();
@@ -232,13 +232,13 @@ async fn the_http_client_streams_a_download() {
     server.await.unwrap();
 }
 
-#[tokio::test]
+#[utopia_async::test]
 async fn a_download_rewinds_from_what_it_kept() {
     // Past the 2 MiB kept in memory, so the rest is replayed from a file.
     const SIZE: usize = 8 << 20;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    utopia_async::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         head(&mut socket).await;
         let data: Vec<u8> = (0..SIZE).map(pattern).collect();
@@ -246,7 +246,7 @@ async fn a_download_rewinds_from_what_it_kept() {
         socket.write_all(&data).await.unwrap();
     });
     let device = S3::new("root", "key", "secret", &format!("http://{address}/bucket"), "us-east-1").unwrap();
-    let mut body = device.read("root/large.bin", 0, None, None).await.unwrap();
+    let mut body = device.read("root/large.bin", 0, None, None, None).await.unwrap();
     assert!(body.is_seekable());
 
     let mut first = Vec::new();
@@ -260,11 +260,11 @@ async fn a_download_rewinds_from_what_it_kept() {
     assert!(whole.iter().enumerate().all(|(i, b)| *b == pattern(i)));
 }
 
-#[tokio::test]
+#[utopia_async::test]
 async fn the_http_client_reads_a_streamed_error() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(async move {
+    utopia_async::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         head(&mut socket).await;
         let body = "<?xml version=\"1.0\"?><Error><Code>NoSuchKey</Code><Message>Gone.</Message></Error>";
@@ -273,8 +273,562 @@ async fn the_http_client_reads_a_streamed_error() {
     });
     let device = S3::new("root", "key", "secret", &format!("http://{address}/bucket"), "us-east-1").unwrap();
 
-    let error = device.read("root/missing.bin", 0, None, None).await.unwrap_err();
+    let error = device.read("root/missing.bin", 0, None, None, None).await.unwrap_err();
 
     assert!(error.is_not_found());
     assert_eq!(error.to_string(), "Gone.");
+}
+
+/// A backend answering each connection with `respond(socket)`, and counting
+/// the requests it received.
+async fn backend<F, Fut>(respond: F) -> (String, Arc<AtomicUsize>)
+where
+    F: Fn(TcpStream) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counted = requests.clone();
+    utopia_async::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            head(&mut socket).await;
+            counted.fetch_add(1, Ordering::SeqCst);
+            utopia_async::spawn(respond(socket));
+        }
+    });
+    (format!("http://{address}"), requests)
+}
+
+/// An S3 device on `endpoint`, measured by telemetry as in production.
+fn measured(endpoint: &str) -> crate::Telemetry {
+    let telemetry = utopia_telemetry::MemoryTelemetry::new();
+    crate::Telemetry::new(&telemetry, Arc::new(S3::new("", "key", "secret", endpoint, "us-east-1").unwrap()))
+}
+
+#[utopia_async::test]
+async fn streamed_bytes_reach_the_sink_before_the_backend_finishes() {
+    const PIECE: usize = 1 << 16;
+    const SIZE: usize = 8 << 20;
+    let (read, wait) = utopia_async::sync::oneshot::channel::<()>();
+    let wait = std::sync::Mutex::new(Some(wait));
+    let (endpoint, requests) = backend(move |mut socket| {
+        let wait = wait.lock().unwrap().take();
+        async move {
+            let head =
+                format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {SIZE}\r\n\r\n");
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&[b'x'; PIECE]).await.unwrap();
+            // The rest only goes out once the sink has seen the first bytes:
+            // a buffered read would wait here forever.
+            if let Some(wait) = wait {
+                let _ = wait.await;
+            }
+            for _ in 1..SIZE / PIECE {
+                socket.write_all(&[b'x'; PIECE]).await.unwrap();
+            }
+        }
+    })
+    .await;
+    let device = measured(&endpoint);
+    let mut read = Some(read);
+    let mut received = 0;
+    let mut largest = 0;
+    let mut sink = |chunk: Bytes| {
+        if let Some(read) = read.take() {
+            let _ = read.send(());
+        }
+        assert!(chunk.iter().all(|b| *b == b'x'));
+        received += chunk.len();
+        largest = largest.max(chunk.len());
+        Ok(())
+    };
+
+    utopia_async::timeout(Duration::from_secs(10), device.stream("/object", &mut sink, 0, None, None))
+        .await
+        .expect("the transfer waited for the whole object")
+        .unwrap();
+
+    assert_eq!(received, SIZE);
+    assert!(largest <= client::CHUNK_SIZE, "a chunk of {largest} bytes");
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+#[utopia_async::test]
+async fn backend_error_bytes_never_reach_the_sink() {
+    let (endpoint, _) = backend(|mut socket| async move {
+        let body = "<Error><Code>NoSuchKey</Code></Error>";
+        let response = format!(
+            "HTTP/1.1 404 Not Found\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    })
+    .await;
+    let mut received = Vec::new();
+    let mut sink = |chunk: Bytes| {
+        received.extend_from_slice(&chunk);
+        Ok(())
+    };
+
+    let error = measured(&endpoint).stream("/missing", &mut sink, 0, None, None).await.unwrap_err();
+
+    assert!(error.is_not_found(), "{error:?}");
+    assert!(received.is_empty());
+}
+
+#[utopia_async::test]
+async fn an_ignored_range_is_refused_before_delivery() {
+    let (endpoint, _) = backend(|mut socket| async move {
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nabcdefgh").await.unwrap();
+    })
+    .await;
+    let mut received = Vec::new();
+    let mut sink = |chunk: Bytes| {
+        received.extend_from_slice(&chunk);
+        Ok(())
+    };
+
+    let error = measured(&endpoint).stream("/ignores-range", &mut sink, 2, Some(4), None).await.unwrap_err();
+
+    assert_eq!(error.php_class(), "Utopia\\Storage\\Exception\\RemoteException");
+    assert_eq!(error.to_string(), "Backend did not honor the requested byte range.");
+    assert!(received.is_empty());
+}
+
+#[utopia_async::test]
+async fn a_truncated_response_is_not_replayed() {
+    let (endpoint, requests) = backend(|mut socket| async move {
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n").await.unwrap();
+        socket.write_all(&[b'x'; 12345]).await.unwrap();
+    })
+    .await;
+    let mut received = Vec::new();
+    let mut sink = |chunk: Bytes| {
+        received.extend_from_slice(&chunk);
+        Ok(())
+    };
+
+    let error = measured(&endpoint).stream("/truncated", &mut sink, 0, None, None).await.unwrap_err();
+
+    assert_eq!(error.php_class(), "Utopia\\Storage\\Exception\\TransportException");
+    assert_eq!(received, vec![b'x'; 12345]);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+#[utopia_async::test]
+async fn a_cancelled_sink_stops_the_transfer_without_replay() {
+    let (endpoint, requests) = backend(|mut socket| async move {
+        let size = 8 << 20;
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n").as_bytes()).await.unwrap();
+        for _ in 0..size / 65536 {
+            if socket.write_all(&[b'x'; 65536]).await.is_err() {
+                return;
+            }
+        }
+    })
+    .await;
+    let mut received = 0;
+    let mut sink = |chunk: Bytes| {
+        received += chunk.len();
+        Err(io::Error::other("Downstream disconnected"))
+    };
+
+    let error = measured(&endpoint).stream("/object", &mut sink, 0, None, None).await.unwrap_err();
+
+    assert!(matches!(&error, Error::Body(e) if e.to_string() == "Downstream disconnected"), "{error:?}");
+    assert!(received > 0);
+    assert!(received <= client::CHUNK_SIZE);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+}
+
+/// Answers every request with `original`, and cannot hand the head over
+/// before the body.
+#[derive(Default)]
+struct Legacy {
+    requests: std::sync::Mutex<Vec<Request>>,
+}
+
+#[async_trait]
+impl Client for Legacy {
+    async fn send(&self, request: &Request) -> std::result::Result<Response, TransportError> {
+        self.requests.lock().unwrap().push(request.clone());
+        Ok(Response::new(200).with_body("original"))
+    }
+}
+
+#[utopia_async::test]
+async fn a_wrapped_legacy_client_keeps_the_buffered_fallback() {
+    let legacy = Arc::new(Legacy::default());
+    let device = S3::new("/root", "key", "secret", "https://s3.example.com", "us-east-1")
+        .unwrap()
+        .with_client(Retry::new(legacy.clone(), RetryStrategy::default()));
+    let mut received = Vec::new();
+    let mut sink = |chunk: Bytes| {
+        received.extend_from_slice(&chunk);
+        Ok(())
+    };
+
+    device.stream("/root/object", &mut sink, 0, None, None).await.unwrap();
+
+    assert_eq!(received, b"original");
+    let requests = legacy.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].header("accept-encoding"), None);
+}
+
+#[test]
+fn a_range_is_honoured_as_php_checks_it() {
+    assert!(honours_range(206, "bytes 2-5/8", 2, Some(4)));
+    assert!(honours_range(206, "bytes 6-7/8", 6, Some(4)));
+    assert!(honours_range(206, "bytes 3-7/8", 3, None));
+    assert!(!honours_range(200, "bytes 2-5/8", 2, Some(4)));
+    assert!(!honours_range(206, "bytes 2-4/8", 2, Some(4)));
+    assert!(!honours_range(206, "bytes 1-5/8", 2, Some(4)));
+    assert!(!honours_range(206, "bytes 2-5/5", 2, Some(4)));
+    assert!(!honours_range(206, "bytes 2-5/*", 2, Some(4)));
+    assert!(!honours_range(206, "items 2-5/8", 2, Some(4)));
+    assert!(!honours_range(206, "bytes +2-5/8", 2, Some(4)));
+    assert!(!honours_range(206, "", 2, Some(4)));
+}
+
+fn addressed(host: &str, bucket: &str, path_style: Option<bool>) -> S3 {
+    S3::new(format!("{bucket}/root"), "key", "secret", host, "us-east-1")
+        .unwrap()
+        .with_bucket(bucket)
+        .unwrap()
+        .with_path_style(path_style)
+        .unwrap()
+}
+
+#[test]
+fn addressing_follows_the_endpoint() {
+    let cases = [
+        ("https://my-bucket.s3.us-east-1.amazonaws.com", "my-bucket", None, "/", "my-bucket/root/x"),
+        ("https://MY-BUCKET.S3.EXAMPLE.COM", "my-bucket", None, "/", "my-bucket/root/x"),
+        ("https://assets.example.com", "assets.example.com", None, "/", "assets.example.com/root/x"),
+        ("http://minio:9000", "minio", None, "/minio", "root/x"),
+        ("https://storage.example.com/s3/", "files", None, "/files", "root/x"),
+        ("https://storage.example.com/s3/files/", "files", None, "/", "files/root/x"),
+        ("http://minio:9000/mybucket/", "MyBucket", None, "/MyBucket", "root/x"),
+        ("https://storage.example.com", "files", Some(false), "/", "files/root/x"),
+        ("https://b.example.com", "b", Some(true), "/b", "root/x"),
+    ];
+    for (host, bucket, path_style, uri, prefix) in cases {
+        let device = addressed(host, bucket, path_style);
+        let expected = (uri.to_owned(), prefix.to_owned());
+        assert_eq!(device.prefix(&format!("{bucket}/root/x")).unwrap(), expected, "{host}");
+    }
+}
+
+#[test]
+fn bucket_requests_collapse_repeated_slashes() {
+    let virtual_hosted = addressed("https://storage.example.com", "files", Some(false));
+    assert_eq!(virtual_hosted.prefix("//files//root///x//").unwrap(), ("/".to_owned(), "files/root/x/".to_owned()));
+    let path_style = addressed("https://storage.example.com", "files", Some(true));
+    assert_eq!(path_style.prefix("//files//root///x//").unwrap(), ("/files".to_owned(), "root/x/".to_owned()));
+    assert!(matches!(path_style.prefix("files/../x"), Err(Error::InvalidArgument(_))));
+    assert!(matches!(path_style.prefix("other/x"), Err(Error::InvalidArgument(_))));
+}
+
+#[test]
+fn addressing_refuses_what_it_cannot_address() {
+    let device = || S3::new("root", "key", "secret", "https://storage.example.com", "us-east-1").unwrap();
+    assert!(matches!(device().with_path_style(Some(true)), Err(Error::InvalidArgument(_))));
+    assert!(matches!(device().with_bucket("").unwrap().with_path_style(Some(true)), Err(Error::InvalidArgument(_))));
+    assert!(matches!(device().with_bucket("my/bucket"), Err(Error::InvalidArgument(_))));
+}
+
+#[test]
+fn directory_deletes_stay_inside_the_root() {
+    let device = addressed("http://minio:9000", "files", None);
+    assert_eq!(device.directory("files/root/x", false).unwrap(), "files/root/x/");
+    for (path, allow_root) in
+        [("files/root", false), ("files/root/x/..", false), ("files", true), ("files/other", true)]
+    {
+        assert!(matches!(device.directory(path, allow_root), Err(Error::InvalidArgument(_))), "{path}");
+    }
+    assert_eq!(device.directory("files/root", true).unwrap(), "files/root/");
+}
+
+#[test]
+fn keys_the_service_kept_are_errors() {
+    let decode = |body: &str| xml::parse(body.as_bytes()).unwrap().decode();
+    let kept_error = |body: &str| match kept(Some(&decode(body)), 200, 2, "root/a/") {
+        Err(Error::Remote { message, error_code, .. }) => (message, error_code),
+        other => panic!("{body}: {other:?}"),
+    };
+    assert_eq!(
+        kept_error("<DeleteResult><Error><Code>AccessDenied</Code><Message>Denied</Message></Error></DeleteResult>"),
+        (
+            "Failed to delete 1 objects under root/a/: ? (AccessDenied: Denied)".to_owned(),
+            Some("AccessDenied".to_owned())
+        )
+    );
+    assert_eq!(
+        kept_error("<DeleteResult><Error/></DeleteResult>"),
+        ("Failed to delete 2 objects under root/a/".to_owned(), None)
+    );
+    assert_eq!(
+        kept_error("<Error><Code>AccessDenied</Code></Error>"),
+        ("Failed to delete 2 objects under root/a/".to_owned(), Some("AccessDenied".to_owned()))
+    );
+    assert!(kept(Some(&decode("<DeleteResult></DeleteResult>")), 200, 2, "root/a/").is_ok());
+}
+
+/// Keeps every request it is sent, answering each with an ETag.
+#[derive(Default)]
+struct Capturing {
+    requests: std::sync::Mutex<Vec<Request>>,
+}
+
+#[async_trait]
+impl Client for Capturing {
+    async fn send(&self, request: &Request) -> std::result::Result<Response, TransportError> {
+        self.requests.lock().unwrap().push(request.clone());
+        Ok(Response::new(200).with_header("ETag", "\"abc\""))
+    }
+}
+
+/// Recomputes the signature the way an S3 server does, from the request as
+/// sent and the secret, so a wrong signing key cannot pass.
+///
+/// PHP: `S3Test::testAuthorizationHeaderCarriesAValidSigV4Signature`.
+#[utopia_async::test]
+async fn the_authorization_header_carries_a_valid_sigv4_signature() {
+    let client = Arc::new(Capturing::default());
+    let device = S3::new("/root", "test-key", "test-secret", "https://s3.example.com", "us-east-1")
+        .unwrap()
+        .with_client(client.clone());
+    device.write("/root/file.txt", Body::from(Bytes::from_static(b"Hello World")), "text/plain").await.unwrap();
+    let request = client.requests.lock().unwrap()[0].clone();
+
+    // Which headers were signed is the sender's choice; everything else is recomputed.
+    let authorization = request.header("authorization").unwrap().to_owned();
+    let signed = authorization.split(',').nth(1).unwrap_or_default().replace("SignedHeaders=", "");
+    let amz_date = request.header("x-amz-date").unwrap().to_owned();
+    let date = &amz_date[..8];
+    let scope = format!("{date}/us-east-1/s3/aws4_request");
+    let (path, query) = request
+        .url
+        .split_once("://")
+        .unwrap()
+        .1
+        .split_once('/')
+        .map_or(("", ""), |(_, rest)| rest.split_once('?').unwrap_or((rest, "")));
+    let mut canonical = vec![request.method.as_str().to_owned(), format!("/{path}"), query.to_owned()];
+    for name in signed.split(';') {
+        canonical.push(format!("{name}:{}", request.header(name).unwrap_or_default().trim()));
+    }
+    canonical.push(String::new());
+    canonical.push(signed.clone());
+    canonical.push(sha256_hex(b"Hello World"));
+    let to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}", sha256_hex(canonical.join("\n").as_bytes()));
+    let mut key = b"AWS4test-secret".to_vec();
+    for part in [date, "us-east-1", "s3", "aws4_request"] {
+        key = hmac(&key, part.as_bytes());
+    }
+
+    assert!(signed.split(';').any(|h| h == "host"));
+    assert_eq!(
+        authorization,
+        format!(
+            "AWS4-HMAC-SHA256 Credential=test-key/{scope},SignedHeaders={signed},Signature={}",
+            hex::encode(hmac(&key, to_sign.as_bytes()))
+        )
+    );
+}
+
+/// The worked example of AWS's SigV4 documentation ("Authenticating
+/// Requests: Using Query Parameters"), so the signature is compared with
+/// one nobody here computed.
+#[test]
+fn presigned_url_matches_the_documented_example() {
+    let device = S3::new(
+        "",
+        "AKIAIOSFODNN7EXAMPLE",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "https://examplebucket.s3.amazonaws.com",
+        "us-east-1",
+    )
+    .unwrap()
+    .with_bucket("examplebucket")
+    .unwrap();
+    assert_eq!(
+        device.presigned_url("test.txt", 86400, Some(1_369_353_600)).unwrap(),
+        "https://examplebucket.s3.amazonaws.com/test.txt\
+         ?X-Amz-Algorithm=AWS4-HMAC-SHA256\
+         &X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request\
+         &X-Amz-Date=20130524T000000Z\
+         &X-Amz-Expires=86400\
+         &X-Amz-SignedHeaders=host\
+         &X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"
+    );
+    for expires in [0, -1, S3::MAX_PRESIGN_SECONDS + 1] {
+        assert!(matches!(device.presigned_url("a.mp4", expires, None), Err(Error::InvalidArgument(_))));
+    }
+}
+
+/// Normal copies send a single `PUT` (`CopyObject`) without a pre-`HEAD`
+/// round-trip; only a 400 size-limit refusal falls back to `HEAD` + multipart
+/// copy.
+#[utopia_async::test]
+async fn copy_object_skips_head_for_normal_objects_and_falls_back_on_size_limit() {
+    struct CopyClient {
+        too_large: bool,
+        methods: std::sync::Mutex<Vec<Method>>,
+    }
+
+    #[async_trait]
+    impl Client for CopyClient {
+        async fn send(&self, request: &Request) -> std::result::Result<Response, TransportError> {
+            self.methods.lock().unwrap().push(request.method);
+            match request.method {
+                Method::Put if request.url.contains("partNumber=") => Ok(Response::new(200)
+                    .with_header("Content-Type", "application/xml")
+                    .with_body(b"<CopyPartResult><ETag>\"part-etag\"</ETag></CopyPartResult>".as_slice())),
+                Method::Put if self.too_large => Ok(Response::new(400)
+                    .with_header("Content-Type", "application/xml")
+                    .with_body(
+                        b"<Error><Code>InvalidRequest</Code><Message>The specified copy source is larger than the maximum allowable size for a copy source: 5368709120</Message></Error>"
+                            .as_slice(),
+                    )),
+                Method::Put => Ok(Response::new(200)
+                    .with_header("Content-Type", "application/xml")
+                    .with_body(b"<CopyObjectResult><ETag>\"copy-etag\"</ETag></CopyObjectResult>".as_slice())),
+                Method::Head => Ok(Response::new(200)
+                    .with_header("Content-Length", (MAX_COPY_OBJECT_SIZE + 1024).to_string())
+                    .with_header("Content-Type", "application/octet-stream")),
+                Method::Post if request.url.contains("uploads") => Ok(Response::new(200)
+                    .with_header("Content-Type", "application/xml")
+                    .with_body(
+                        b"<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>"
+                            .as_slice(),
+                    )),
+                Method::Post => Ok(Response::new(200)
+                    .with_header("Content-Type", "application/xml")
+                    .with_body(
+                        b"<CompleteMultipartUploadResult><ETag>\"final-etag\"</ETag></CompleteMultipartUploadResult>"
+                            .as_slice(),
+                    )),
+                _ => Ok(Response::new(405)),
+            }
+        }
+    }
+
+    let small = Arc::new(CopyClient { too_large: false, methods: Default::default() });
+    let device = S3::new("/", "k", "s", "https://b.s3.us-east-1.amazonaws.com", "us-east-1")
+        .unwrap()
+        .with_bucket("b")
+        .unwrap()
+        .with_client(small.clone());
+    assert!(device.copy("a.log", "processing/a.log", None, crate::COPY_CHUNK_SIZE).await.unwrap());
+    assert_eq!(*small.methods.lock().unwrap(), vec![Method::Put]);
+
+    let large = Arc::new(CopyClient { too_large: true, methods: Default::default() });
+    let device = S3::new("/", "k", "s", "https://b.s3.us-east-1.amazonaws.com", "us-east-1")
+        .unwrap()
+        .with_bucket("b")
+        .unwrap()
+        .with_client(large.clone());
+    assert!(device.copy("big.bin", "copied/big.bin", None, crate::COPY_CHUNK_SIZE).await.unwrap());
+    // Rejected PUT -> HEAD -> POST ?uploads -> 2x PUT ?partNumber -> POST ?uploadId
+    assert_eq!(
+        *large.methods.lock().unwrap(),
+        vec![Method::Put, Method::Head, Method::Post, Method::Put, Method::Put, Method::Post]
+    );
+}
+
+#[test]
+fn iso8601_fast_path_matches_php_date_parser() {
+    for sample in
+        ["2026-12-04T11:00:00.000Z", "2026-12-04T11:00:00Z", "2026-12-04T11:00:00.123456Z", "2024-02-29T23:59:59.5Z"]
+    {
+        let fast = parse_iso8601_utc(sample).expect("fast path parses standard ISO-8601 UTC");
+        let php = php_std::datetime::DateTime::new(sample.as_bytes(), None, &php_std::datetime::TzInfo::utc()).unwrap();
+        assert_eq!(fast.unix_timestamp(), php.timestamp(), "{sample}");
+        assert_eq!(fast.nanosecond() / 1000, php.microsecond() as u32, "{sample}");
+    }
+    assert!(parse_iso8601_utc("Fri, 04 Dec 2026 11:00:00 GMT").is_none());
+    assert!(date("Fri, 04 Dec 2026 11:00:00 GMT").is_some());
+}
+
+#[utopia_async::test]
+async fn list_files_and_delete_path_stream_paginated_listings() {
+    struct ListClient {
+        deleted_bodies: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Client for ListClient {
+        async fn send(&self, request: &Request) -> std::result::Result<Response, TransportError> {
+            match request.method {
+                Method::Get if request.url.contains("continuation-token=page-2") => {
+                    Ok(Response::new(200).with_header("Content-Type", "application/xml").with_body(
+                        br#"<ListBucketResult>
+                            <IsTruncated>false</IsTruncated>
+                            <Contents>
+                                <Key>root/dir/b.txt</Key>
+                                <LastModified>2026-12-04T11:05:00.000Z</LastModified>
+                                <ETag>&quot;etag-b&quot;</ETag>
+                                <Size>99</Size>
+                            </Contents>
+                        </ListBucketResult>"#
+                            .as_slice(),
+                    ))
+                }
+                Method::Get => Ok(Response::new(200).with_header("Content-Type", "application/xml").with_body(
+                    br#"<ListBucketResult>
+                            <IsTruncated>true</IsTruncated>
+                            <NextContinuationToken>page-2</NextContinuationToken>
+                            <Contents>
+                                <Key>root/dir/a &amp; 1.txt</Key>
+                                <LastModified>2026-12-04T11:00:00.000Z</LastModified>
+                                <ETag>&quot;etag-a&quot;</ETag>
+                                <Size>12</Size>
+                            </Contents>
+                        </ListBucketResult>"#
+                        .as_slice(),
+                )),
+                Method::Post if request.url.contains("delete=") => {
+                    let bytes = request.body.bytes().await.unwrap();
+                    let body = String::from_utf8_lossy(&bytes).into_owned();
+                    self.deleted_bodies.lock().unwrap().push(body);
+                    Ok(Response::new(200)
+                        .with_header("Content-Type", "application/xml")
+                        .with_body(b"<DeleteResult></DeleteResult>".as_slice()))
+                }
+                _ => Ok(Response::new(405)),
+            }
+        }
+    }
+
+    let client = Arc::new(ListClient { deleted_bodies: Default::default() });
+    let device = S3::new("root", "k", "s", "https://b.s3.us-east-1.amazonaws.com", "us-east-1")
+        .unwrap()
+        .with_bucket("b")
+        .unwrap()
+        .with_client(client.clone());
+
+    let page1 = device.list_files("root/dir", 1, None).await.unwrap();
+    assert_eq!(page1.cursor.as_deref(), Some("page-2"));
+    assert_eq!(page1.files.len(), 1);
+    assert_eq!(page1.files[0].path, "root/dir/a & 1.txt");
+    assert_eq!(page1.files[0].size, 12);
+    assert_eq!(page1.files[0].etag.as_deref(), Some("etag-a"));
+    assert_eq!(page1.files[0].modified_at.unwrap().unix_timestamp(), 1_796_382_000);
+
+    let page2 = device.list_files("root/dir", 1, page1.cursor.as_deref()).await.unwrap();
+    assert_eq!(page2.cursor, None);
+    assert_eq!(page2.files.len(), 1);
+    assert_eq!(page2.files[0].path, "root/dir/b.txt");
+    assert_eq!(page2.files[0].size, 99);
+    assert_eq!(page2.files[0].etag.as_deref(), Some("etag-b"));
+
+    // delete_path walks both pages and submits all discovered keys for deletion.
+    assert!(device.delete_path("dir").await.unwrap());
+    let deletes = client.deleted_bodies.lock().unwrap();
+    assert_eq!(deletes.len(), 2);
+    assert!(deletes[0].contains("<Key>root/dir/a &amp; 1.txt</Key>"), "{}", deletes[0]);
+    assert!(deletes[1].contains("<Key>root/dir/b.txt</Key>"), "{}", deletes[1]);
 }

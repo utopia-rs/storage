@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures_util::stream::{self, BoxStream, StreamExt, TryStreamExt};
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use utopia_async::sync::{Mutex, OwnedMutexGuard};
 
 use super::retry::RetryStrategy;
 use crate::{Body, Source};
@@ -80,7 +80,7 @@ impl Request {
 /// use utopia_storage::Body;
 /// use utopia_storage::s3::Payload;
 ///
-/// # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+/// # utopia_async::Builder::current_thread().build().unwrap().block_on(async {
 /// let payload = Payload::from_body(Body::from("Hello World"));
 /// assert_eq!(&payload.bytes().await?[..], b"Hello World");
 /// assert_eq!(&payload.bytes().await?[..], b"Hello World"); // read again from the start
@@ -340,6 +340,19 @@ pub trait Client: Send + Sync {
         let Response { status, headers, body } = self.send(request).await?;
         Ok(Response { status, headers, body: Body::from(body) })
     }
+
+    /// Whether [`Client::stream`] hands the response over as soon as its
+    /// head arrives, before the body. When it does, [`S3`](crate::S3)'s
+    /// [`Device::stream`](crate::Device::stream) checks the head and
+    /// delivers the body as it arrives; otherwise it reads the object
+    /// through [`Device::read`](crate::Device::read) first. Default `false`,
+    /// as the default [`Client::stream`] reads the body whole.
+    ///
+    /// PHP: `ResponseStreamingClientInterface::supportsResponseStreaming()`
+    /// (a client without the interface does not).
+    fn supports_response_streaming(&self) -> bool {
+        false
+    }
 }
 
 #[async_trait]
@@ -350,6 +363,10 @@ impl<C: Client + ?Sized> Client for std::sync::Arc<C> {
 
     async fn stream(&self, request: &Request) -> Result<Response<Body>, TransportError> {
         (**self).stream(request).await
+    }
+
+    fn supports_response_streaming(&self) -> bool {
+        (**self).supports_response_streaming()
     }
 }
 
@@ -372,7 +389,7 @@ impl<C: Client> Retry<C> {
     async fn wait(&self, delay: Option<f64>) -> bool {
         let Some(delay) = delay else { return false };
         if delay > 0.0 {
-            tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+            utopia_async::sleep(Duration::from_secs_f64(delay)).await;
         }
         true
     }
@@ -427,6 +444,10 @@ impl<C: Client> Client for Retry<C> {
             attempt += 1;
         }
     }
+
+    fn supports_response_streaming(&self) -> bool {
+        self.inner.supports_response_streaming()
+    }
 }
 
 /// What [`HttpClient`] sends: a [`Payload`] as a hyper body.
@@ -440,10 +461,7 @@ type Outgoing = http_body_util::combinators::UnsyncBoxBody<Bytes, io::Error>;
 /// PHP: `utopia-php/client` with the cURL adapter, which `S3` wraps in
 /// `Retry` with `S3\RetryStrategy` unless given a client.
 pub struct HttpClient {
-    inner: hyper_util::client::legacy::Client<
-        hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
-        Outgoing,
-    >,
+    inner: hyper_util::client::legacy::Client<hyper_rustls::HttpsConnector<utopia_async::hyper::Connector>, Outgoing>,
 }
 
 impl Default for HttpClient {
@@ -455,15 +473,26 @@ impl Default for HttpClient {
 impl HttpClient {
     /// A client with its own connection pool.
     pub fn new() -> Self {
-        let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+        let mut http = utopia_async::hyper::Connector::new();
         http.enforce_http(false);
         http.set_keepalive(Some(Duration::from_secs(60)));
+        // Build TLS with an explicit `ring` provider so binaries that also pull
+        // in `aws-lc-rs` do not depend on a process-wide default provider.
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("ring supports TLS 1.2 and 1.3")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         let tls = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_webpki_roots()
+            .with_tls_config(tls_config)
             .https_or_http()
             .enable_http1()
             .wrap_connector(http);
-        let inner = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build(tls);
+        let inner = hyper_util::client::legacy::Client::builder(utopia_async::hyper::Executor).build(tls);
         HttpClient { inner }
     }
 
@@ -528,6 +557,10 @@ impl Client for HttpClient {
     async fn stream(&self, request: &Request) -> Result<Response<Body>, TransportError> {
         let (status, headers, body) = self.request(request).await?;
         Ok(Response { status, headers, body: Body::new(Incoming { body, pending: Bytes::new() }) })
+    }
+
+    fn supports_response_streaming(&self) -> bool {
+        true
     }
 }
 

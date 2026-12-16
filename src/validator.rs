@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::io::Read;
 
-use utopia_validators::{Type, Validator, Value};
+use utopia_validators::object::{Type, Validator, Value};
 
 use crate::{Error, Result};
 
@@ -11,7 +11,7 @@ use crate::{Error, Result};
 ///
 /// ```
 /// use utopia_storage::validator::FileExt;
-/// use utopia_validators::Validator;
+/// use utopia_validators::object::Validator;
 ///
 /// let validator = FileExt::new(["gif", "gz"]);
 /// assert!(validator.is_valid(&"archive.tar.gz".into()));
@@ -44,6 +44,8 @@ impl FileExt {
     pub const TYPE_PNG: &'static str = "png";
     /// `gz`.
     pub const TYPE_GZIP: &'static str = "gz";
+    /// `tar`.
+    pub const TYPE_TAR: &'static str = "tar";
     /// `zip`.
     pub const TYPE_ZIP: &'static str = "zip";
 
@@ -83,7 +85,7 @@ fn extension(path: &str) -> &str {
 ///
 /// ```
 /// use utopia_storage::validator::FileName;
-/// use utopia_validators::Validator;
+/// use utopia_validators::object::Validator;
 ///
 /// assert!(FileName.is_valid(&"test.test-test_test".into()));
 /// assert!(!FileName.is_valid(&"../test".into()));
@@ -124,7 +126,7 @@ impl Validator for FileName {
 ///
 /// ```
 /// use utopia_storage::validator::FileSize;
-/// use utopia_validators::Validator;
+/// use utopia_validators::object::Validator;
 ///
 /// let validator = FileSize::new(1000);
 /// assert!(validator.is_valid(&1000.into()));
@@ -211,7 +213,7 @@ impl Kind {
 ///
 /// ```
 /// use utopia_storage::validator::FileType;
-/// use utopia_validators::Validator;
+/// use utopia_validators::object::Validator;
 ///
 /// let validator = FileType::new(["jpeg"])?;
 /// assert!(!validator.is_valid(&"/no/such/file".into()));

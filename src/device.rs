@@ -2,10 +2,12 @@
 //! operations take and return.
 
 use std::any::Any;
+use std::io;
 
 use async_trait::async_trait;
-use chrono::{DateTime, FixedOffset};
+use bytes::Bytes;
 use indexmap::IndexMap;
+use time::OffsetDateTime;
 
 use crate::{Body, Error, Result};
 
@@ -88,10 +90,13 @@ pub struct FileInfo {
     /// The size in bytes.
     pub size: u64,
     /// When it last changed, if known.
-    pub modified_at: Option<DateTime<FixedOffset>>,
+    pub modified_at: Option<OffsetDateTime>,
     /// Its ETag, if known: the MD5 hash of a local file, the object's ETag
     /// on S3.
     pub etag: Option<String>,
+    /// Its MIME type, if known: detected from a local file's content, the
+    /// object's `Content-Type` (without parameters) on S3.
+    pub mime_type: Option<String>,
 }
 
 /// One page of a file listing.
@@ -116,7 +121,7 @@ pub struct UploadInfo {
     /// The upload's ID, for [`Device::abort`].
     pub upload_id: String,
     /// When it was started, if known.
-    pub initiated_at: Option<DateTime<FixedOffset>>,
+    pub initiated_at: Option<OffsetDateTime>,
 }
 
 /// One page of multipart uploads in progress.
@@ -257,10 +262,42 @@ pub trait Device: Send + Sync + Any {
     async fn abort(&self, path: &str, upload_id: &str) -> Result<bool>;
 
     /// Reads `length` bytes (to the end when `None`) from `offset`. With an
-    /// ETag, reads only while the file still carries it.
+    /// ETag, reads only while the file still carries it. With a time
+    /// (`modified_since`), reads only if the file was modified after it, and
+    /// fails with [`Error::NotModified`] otherwise: age and bytes told apart
+    /// in one request. A time and an ETag cannot be combined
+    /// ([`Error::InvalidArgument`]), because services disagree on which one
+    /// wins.
     ///
-    /// PHP: `read()`.
-    async fn read(&self, path: &str, offset: u64, length: Option<u64>, etag: Option<&str>) -> Result<Body>;
+    /// PHP: `read($path, $offset, $length, $etag, $modifiedSince)`.
+    async fn read(
+        &self,
+        path: &str,
+        offset: u64,
+        length: Option<u64>,
+        etag: Option<&str>,
+        modified_since: Option<OffsetDateTime>,
+    ) -> Result<Body>;
+
+    /// Delivers `length` bytes (to the end when `None`) from `offset` to
+    /// `sink` as they are read, without keeping the file in memory. With an
+    /// ETag, delivers only while the file still carries it. An error from
+    /// the sink stops the transfer and comes back as [`Error::Body`].
+    ///
+    /// By default the file is [read](Device::read) and passed on in pieces
+    /// of 512 KiB ([`stream`]).
+    ///
+    /// PHP: `stream()`.
+    async fn stream(
+        &self,
+        path: &str,
+        sink: &mut dyn Sink,
+        offset: u64,
+        length: Option<u64>,
+        etag: Option<&str>,
+    ) -> Result<()> {
+        stream(self, path, sink, offset, length, etag).await
+    }
 
     /// Writes a file, replacing whatever was there. Returns its ETag.
     ///
@@ -335,6 +372,85 @@ pub trait Device: Send + Sync + Any {
     fn as_any(&self) -> &dyn Any;
 }
 
+/// How much of a file [`stream`] reads at a time: 512 KiB.
+const STREAM_CHUNK_SIZE: usize = 524_288;
+
+/// Where [`Device::stream`] delivers a file, chunk by chunk. An error stops
+/// the transfer.
+///
+/// Any `FnMut(Bytes) -> io::Result<()> + Send` closure is a sink; implement
+/// it on a type of your own to write each chunk asynchronously (to a
+/// response body, a socket).
+///
+/// ```
+/// use bytes::Bytes;
+/// use utopia_storage::{Device, Local};
+///
+/// # utopia_async::run(async {
+/// let device = Local::new("/tmp");
+/// device.write("/tmp/sink.txt", "Hello World".into(), "text/plain").await?;
+/// let mut received = Vec::new();
+/// let mut sink = |chunk: Bytes| {
+///     received.extend_from_slice(&chunk);
+///     Ok(())
+/// };
+/// device.stream("/tmp/sink.txt", &mut sink, 6, None, None).await?;
+/// assert_eq!(received, b"World");
+/// # Ok::<(), utopia_storage::Error>(())
+/// # }).unwrap();
+/// ```
+///
+/// ```php
+/// use Utopia\Psr7\Stream;
+/// use Utopia\Storage\Device\Local;
+///
+/// $device = new Local('/tmp');
+/// $device->write('/tmp/sink.txt', new Stream('Hello World'), 'text/plain');
+/// $received = '';
+/// $device->stream('/tmp/sink.txt', function (string $chunk) use (&$received): void {
+///     $received .= $chunk;
+/// }, 6);
+/// echo $received, "\n"; // World
+/// ```
+///
+/// PHP: the `callable(string): void $sink` of `stream()`; an exception it
+/// throws stops the transfer and propagates.
+#[async_trait]
+pub trait Sink: Send {
+    /// Takes the next chunk.
+    async fn write(&mut self, chunk: Bytes) -> io::Result<()>;
+}
+
+#[async_trait]
+impl<F: FnMut(Bytes) -> io::Result<()> + Send> Sink for F {
+    async fn write(&mut self, chunk: Bytes) -> io::Result<()> {
+        self(chunk)
+    }
+}
+
+/// The streamed read every device can fall back to: [`Device::read`], then
+/// its body passed to `sink` 512 KiB at a time. The default
+/// [`Device::stream`].
+///
+/// PHP: the base `Device::stream()`.
+pub async fn stream<D: Device + ?Sized>(
+    device: &D,
+    path: &str,
+    sink: &mut dyn Sink,
+    offset: u64,
+    length: Option<u64>,
+    etag: Option<&str>,
+) -> Result<()> {
+    let mut body = device.read(path, offset, length, etag, None).await?;
+    loop {
+        let chunk = body.read(STREAM_CHUNK_SIZE).await.map_err(Error::Body)?;
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        sink.write(chunk).await.map_err(Error::Body)?;
+    }
+}
+
 /// Resolves `.`, `..` and repeated separators in a path, without touching
 /// the disk, into an absolute path.
 ///
@@ -394,7 +510,7 @@ pub async fn copy(
     let content_type = from.file_mime_type(source).await?;
     let chunk_size = chunk_size as u64;
     if size <= chunk_size {
-        let data = from.read(source, 0, None, None).await?;
+        let data = from.read(source, 0, None, None, None).await?;
         to.write(target, data, &content_type).await?;
         return Ok(true);
     }
@@ -402,7 +518,7 @@ pub async fn copy(
     let mut metadata = Metadata { content_type: Some(content_type.clone()), ..Metadata::default() };
     for counter in 0..total {
         let result = async {
-            let data = from.read(source, counter as u64 * chunk_size, Some(chunk_size), None).await?;
+            let data = from.read(source, counter as u64 * chunk_size, Some(chunk_size), None, None).await?;
             to.upload(data, target, &content_type, counter + 1, total, &mut metadata).await
         }
         .await;
