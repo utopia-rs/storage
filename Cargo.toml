@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.100"
 name = "utopia-storage"
-version = "0.1.0"
+version = "0.1.1"
 build = false
 publish = true
 autolib = false
@@ -23,7 +23,7 @@ autotests = false
 autobenches = false
 description = "File storage devices: the local disk and S3-compatible object stores (AWS, DigitalOcean Spaces, Backblaze, Linode, Wasabi), with chunked uploads, conditional writes, telemetry and upload validators."
 readme = "README.md"
-license = "BSD-3-Clause"
+license = "MIT"
 repository = "https://github.com/utopia-rs/storage"
 
 [package.metadata.utopia]
@@ -54,6 +54,9 @@ path = "src/lib.rs"
 
 [dependencies.async-trait]
 version = "0.1"
+
+[dependencies.aws-lc-rs]
+version = "1"
 
 [dependencies.base64]
 version = "0.22"
@@ -93,8 +96,8 @@ optional = true
 [dependencies.hyper-rustls]
 version = "0.27"
 features = [
+    "aws-lc-rs",
     "http1",
-    "ring",
     "tls12",
     "webpki-roots",
 ]
@@ -130,9 +133,6 @@ features = ["thread_rng"]
 optional = true
 default-features = false
 
-[dependencies.ring]
-version = "0.17"
-
 [dependencies.rustix]
 version = "1"
 features = [
@@ -143,9 +143,10 @@ features = [
 default-features = false
 
 [dependencies.rustls]
-version = "0.23"
+version = "0.23.22"
 features = [
-    "ring",
+    "aws_lc_rs",
+    "prefer-post-quantum",
     "std",
     "tls12",
 ]
@@ -162,16 +163,16 @@ version = "2"
 version = "0.3"
 
 [dependencies.utopia-async]
-version = "0.1.0"
+version = "0.1.2"
 features = ["hyper"]
 
 [dependencies.utopia-telemetry]
-version = "0.1.0"
+version = "0.1.1"
 optional = true
 default-features = false
 
 [dependencies.utopia-validators]
-version = "0.1.1"
+version = "0.1.2"
 features = ["object"]
 
 [dependencies.webpki-roots]
@@ -179,7 +180,7 @@ version = "1"
 optional = true
 
 [dev-dependencies.utopia-telemetry]
-version = "0.1.0"
+version = "0.1.1"
 default-features = false
 
 [lints.clippy]
